@@ -1,0 +1,208 @@
+diff --git a/src/joystick/SDL_joystick.c b/src/joystick/SDL_joystick.c
+index bbdbcc0..c0ab270 100644
+--- a/src/joystick/SDL_joystick.c
++++ b/src/joystick/SDL_joystick.c
+@@ -139,6 +139,7 @@ typedef struct SDL_JoystickUpdateThread
+     SDL_Mutex *lock;
+     SDL_Condition *wake;
+     bool running SDL_GUARDED_BY(lock);
++    bool initial_pass_complete SDL_GUARDED_BY(lock);
+     Uint32 passes_requested SDL_GUARDED_BY(lock);
+     Uint32 passes_started SDL_GUARDED_BY(lock);
+ } SDL_JoystickUpdateThread;
+@@ -1674,7 +1675,14 @@ static int SDLCALL JoystickUpdateThread(void *data)
+ 
+     InitJoystickUpdates();
+ 
++    /* Publish the initial device list on the update thread, including its
++       thread-affine driver initialization, before the caller's first scan. */
++    SDL_RequestJoystickDeviceUpdate(true);
++    RunJoystickUpdates();
++
+     SDL_LockMutex(thread->lock);
++    thread->initial_pass_complete = true;
++    SDL_BroadcastCondition(thread->wake);
+     for ( ; ; ) {
+         while (thread->running && thread->passes_requested == thread->passes_started) {
+             if (!SDL_WaitConditionTimeout(thread->wake, thread->lock, SDL_joystick_async_update_timeout)) {
+@@ -1754,6 +1762,7 @@ static bool SDL_CreateJoystickUpdateThread(void)
+     }
+ 
+     thread->running = true;
++    thread->initial_pass_complete = false;
+     thread->passes_requested = 0;
+     thread->passes_started = 0;
+     thread->thread = SDL_CreateThread(JoystickUpdateThread, "SDLJoystickThread", thread);
+@@ -1831,8 +1840,23 @@ bool SDL_InitJoysticks(void)
+     SDL_UnlockJoysticks();
+ 
+     if (joystick_thread) {
+-        SDL_RequestJoystickDeviceUpdate(true);
+-        SDL_WakeJoystickUpdateThread();
++        /* Do not wait while holding the joystick lock: the worker needs it.
++           Bound the wait so unusual hardware cannot indefinitely block startup.
++           Normal device discovery and hotplug remain asynchronous afterwards. */
++        SDL_JoystickUpdateThread *thread = &SDL_joystick_device_thread;
++        const Uint64 deadline = SDL_GetTicks() + 10000;
++        bool ready;
++        SDL_LockMutex(thread->lock);
++        while (!thread->initial_pass_complete && thread->running) {
++            const Uint64 now = SDL_GetTicks();
++            if (now >= deadline) {
++                break;
++            }
++            SDL_WaitConditionTimeout(thread->wake, thread->lock, (Sint32)(deadline - now));
++        }
++        ready = thread->initial_pass_complete;
++        SDL_UnlockMutex(thread->lock);
++        SDL_Log("DLKafe startup: initial joystick pass %s", ready ? "complete" : "timed out");
+     } else {
+         InitJoystickUpdates();
+ 
+diff --git a/src/joystick/windows/SDL_dinputjoystick.c b/src/joystick/windows/SDL_dinputjoystick.c
+index 3ef0e4a..ad8fb58 100644
+--- a/src/joystick/windows/SDL_dinputjoystick.c
++++ b/src/joystick/windows/SDL_dinputjoystick.c
+@@ -390,6 +390,13 @@ static void FreeDInputDevice(SDL_JoystickDevice *device)
+ }
+ 
+ // helper function for direct input, gets called for each connected joystick
++/* DLKafe experimental fork: enumeration uses its own DirectInput interface. */
++typedef struct DINPUT_EnumContext
++{
++    LPDIRECTINPUT8 input;
++    DINPUT_CachedDevice **devices;
++} DINPUT_EnumContext;
++
+ static BOOL CALLBACK EnumJoystickDetectCallback(LPCDIDEVICEINSTANCE pDeviceInstance, LPVOID pContext)
+ {
+ #define CHECK(expression)  \
+@@ -397,7 +404,8 @@ static BOOL CALLBACK EnumJoystickDetectCallback(LPCDIDEVICEINSTANCE pDeviceInsta
+         if (!(expression)) \
+             goto err;      \
+     }
+-    DINPUT_CachedDevice **devices = (DINPUT_CachedDevice **)pContext;
++    DINPUT_EnumContext *context = (DINPUT_EnumContext *)pContext;
++    DINPUT_CachedDevice **devices = context->devices;
+     DINPUT_CachedDevice *entry;
+     Uint16 vendor = 0;
+     Uint16 product = 0;
+@@ -407,7 +415,7 @@ static BOOL CALLBACK EnumJoystickDetectCallback(LPCDIDEVICEINSTANCE pDeviceInsta
+ 
+     // We are only supporting HID devices.
+     CHECK(pDeviceInstance->dwDevType & DIDEVTYPE_HID);
+-    CHECK(SUCCEEDED(IDirectInput8_CreateDevice(dinput, &pDeviceInstance->guidInstance, &dxdevice, NULL)));
++    CHECK(SUCCEEDED(IDirectInput8_CreateDevice(context->input, &pDeviceInstance->guidInstance, &dxdevice, NULL)));
+     CHECK(QueryDevicePath(dxdevice, &hidPath));
+     CHECK(QueryDeviceInfo(dxdevice, &vendor, &product));
+     CHECK(QueryDeviceName(dxdevice, &product_string));
+@@ -832,11 +840,11 @@ static bool DINPUT_JoystickInit(void)
+     return true;
+ }
+ 
+-static void FreeCachedDevices(void)
++static void FreeCachedDeviceList(DINPUT_CachedDevice **list)
+ {
+-    while (DINPUT_cached_devices) {
+-        DINPUT_CachedDevice *entry = DINPUT_cached_devices;
+-        DINPUT_cached_devices = DINPUT_cached_devices->next;
++    while (*list) {
++        DINPUT_CachedDevice *entry = *list;
++        *list = entry->next;
+ 
+         SDL_free(entry->path);
+         SDL_free(entry->name);
+@@ -844,7 +852,12 @@ static void FreeCachedDevices(void)
+     }
+ }
+ 
+-static void UpdateCachedDevices(void)
++static void FreeCachedDevices(void)
++{
++    FreeCachedDeviceList(&DINPUT_cached_devices);
++}
++
++static void UpdateCachedDevices(bool separate_interface)
+ {
+     ULONG HID_interfaces_length = 0;
+     WCHAR *HID_interfaces;
+@@ -859,8 +872,36 @@ static void UpdateCachedDevices(void)
+     }
+ 
+     // Look for DirectInput joysticks, wheels, head trackers, gamepads, etc..
++    DINPUT_CachedDevice *fresh = NULL;
++    LPDIRECTINPUT8 enumeration_input = dinput;
++    HRESULT result = S_OK;
++    Uint64 started = SDL_GetTicksNS();
++    if (separate_interface) {
++        enumeration_input = NULL;
++        result = CoCreateInstance(&CLSID_DirectInput8, NULL, CLSCTX_INPROC_SERVER,
++                                  &IID_IDirectInput8, (LPVOID *)&enumeration_input);
++        if (SUCCEEDED(result)) {
++            result = IDirectInput8_Initialize(enumeration_input, GetModuleHandle(NULL), DIRECTINPUT_VERSION);
++        }
++    }
++    if (SUCCEEDED(result)) {
++        DINPUT_EnumContext context = { enumeration_input, &fresh };
++        result = IDirectInput8_EnumDevices(enumeration_input, DI8DEVCLASS_GAMECTRL,
++                                           EnumJoystickDetectCallback, &context, DIEDFL_ATTACHEDONLY);
++    }
++    if (separate_interface && enumeration_input) {
++        IDirectInput8_Release(enumeration_input);
++    }
++    SDL_Log("DLKafe DInput refresh: separate=%d duration_ms=%.3f result=0x%08lx",
++            (int)separate_interface, (double)(SDL_GetTicksNS() - started) / 1000000.0,
++            (unsigned long)result);
++    if (FAILED(result)) {
++        FreeCachedDeviceList(&fresh);
++        SDL_free(HID_interfaces);
++        return; // Keep last successful cache and retry on next query.
++    }
+     FreeCachedDevices();
+-    IDirectInput8_EnumDevices(dinput, DI8DEVCLASS_GAMECTRL, EnumJoystickDetectCallback, &DINPUT_cached_devices, DIEDFL_ATTACHEDONLY);
++    DINPUT_cached_devices = fresh;
+ 
+     SDL_free(DINPUT_cached_interfaces);
+     DINPUT_cached_interfaces = HID_interfaces;
+@@ -927,7 +968,7 @@ static void DINPUT_JoystickInitUpdates(void)
+     }
+ 
+     // Do the initial enumeration without holding the joystick lock, the first query will use the cached devices
+-    UpdateCachedDevices();
++    UpdateCachedDevices(false);
+ }
+ 
+ static SDL_JoystickDevice *CreateDInputDevice(const DINPUT_CachedDevice *entry)
+@@ -975,7 +1016,17 @@ static SDL_JoystickDevice *DINPUT_JoystickQueryDevices(void)
+         return NULL;
+     }
+ 
+-    UpdateCachedDevices();
++    /* Only the async update worker queries this private cache. Shutdown joins
++       that worker before destroying it. Keep publication under the SDL lock.
++       Use a separate COM interface so Open() can use the original interface. */
++    if (SDL_GetHintBoolean("DLKAFE_DINPUT_UNLOCKED_REFRESH", false) &&
++        SDL_JoystickUpdateThreadRunning()) {
++        SDL_UnlockJoysticks();
++        UpdateCachedDevices(true);
++        SDL_LockJoysticks();
++    } else {
++        UpdateCachedDevices(false);
++    }
+ 
+     for (DINPUT_CachedDevice *entry = DINPUT_cached_devices; entry; entry = entry->next) {
+         SDL_JoystickDevice *device = CreateDInputDevice(entry);
+@@ -1018,7 +1069,12 @@ static bool DINPUT_JoystickPrepareDevice(SDL_JoystickDevice *device)
+     device->name = SDL_CreateJoystickName(data->vendor, data->product, manufacturer_string, product_string);
+     if (data->vendor && data->product) {
+         Uint16 bus;
+-        if (IsBluetoothDevicePath(device->path)) {
++        /* DLKafe VPX compatibility: retain the legacy DirectInput GUID
++           for the DIY controller (E502:BBAB), including Bluetooth transport.
++           Keep upstream bus detection unchanged for every other device. */
++        if (data->vendor == 0xE502 && data->product == 0xBBAB) {
++            bus = SDL_HARDWARE_BUS_USB;
++        } else if (IsBluetoothDevicePath(device->path)) {
+             bus = SDL_HARDWARE_BUS_BLUETOOTH;
+         } else {
+             bus = SDL_HARDWARE_BUS_USB;
