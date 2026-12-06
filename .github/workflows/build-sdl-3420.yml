@@ -1,0 +1,63 @@
+name: Build stock SDL 3.4.20 Windows x64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 35
+    steps:
+      - name: Checkout experiment repository
+        uses: actions/checkout@v4
+
+      - name: Fetch pinned stock SDL 3.4.20
+        shell: pwsh
+        run: |
+          $revision = 'f00dc919ca35b9756316e86c4777392de442f9b2'
+          git init SDL
+          if ($LASTEXITCODE) { throw 'git init failed' }
+          git -C SDL fetch --depth=1 https://github.com/libsdl-org/SDL.git $revision
+          if ($LASTEXITCODE) { throw 'SDL fetch failed' }
+          git -C SDL checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE) { throw 'SDL checkout failed' }
+          if ((git -C SDL rev-parse HEAD).Trim() -ne $revision) { throw 'Unexpected SDL revision' }
+
+      - name: Configure SDL
+        shell: pwsh
+        run: |
+          cmake -S SDL -B build -G "Visual Studio 18 2026" -A x64 -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF
+          if ($LASTEXITCODE) { throw 'CMake configure failed' }
+
+      - name: Compile SDL3
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --target SDL3-shared --parallel 4
+          if ($LASTEXITCODE) { throw 'SDL compilation failed' }
+
+      - name: Package stock DLL and provenance
+        shell: pwsh
+        run: |
+          $dll = @(Get-ChildItem build -Recurse -File -Filter SDL3.dll | Where-Object { $_.DirectoryName -match '[\\/]Release([\\/]|$)' })
+          if ($dll.Count -ne 1) { throw "Expected one Release SDL3.dll; found $($dll.Count)" }
+          New-Item -ItemType Directory -Path artifact | Out-Null
+          Copy-Item $dll[0].FullName artifact/SDL3.dll
+          Copy-Item SDL/LICENSE.txt artifact/LICENSE.txt
+          @(
+            'Unmodified upstream SDL 3.4.20 source, separately compiled.'
+            'Do not install into VPX. For standalone diagnostics only.'
+            "SDL source: $(git -C SDL rev-parse HEAD)"
+            "Experiment repository commit: $env:GITHUB_SHA"
+            "DLL SHA256: $((Get-FileHash artifact/SDL3.dll -Algorithm SHA256).Hash)"
+          ) | Set-Content artifact/BUILD_INFO.txt
+
+      - name: Upload Windows x64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DLKafe-SDL3420-Stock-x64
+          path: artifact/
+          if-no-files-found: error
+          retention-days: 7
